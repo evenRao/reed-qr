@@ -8,7 +8,9 @@ use rxing::{
     },
 };
 
-use crate::{Detection, Error, Landmark, PayloadStatus};
+use crate::{Detection, Error, Landmark, PayloadStatus, alignment};
+
+const MAX_ALIGNMENT_RETRIES: usize = 8;
 
 fn is_miss(error: &Exceptions) -> bool {
     matches!(
@@ -29,15 +31,32 @@ pub(crate) fn decode(pixels: Vec<u8>, width: u32, height: u32) -> Result<Vec<Det
         TryHarder: Some(true),
         ..Default::default()
     };
-    let candidates = match MultiDetector::new(bitmap.get_black_matrix()).detectMulti(&hints) {
+    let matrix = bitmap.get_black_matrix();
+    let candidates = match MultiDetector::new(matrix).detectMulti(&hints) {
         Ok(found) => found,
         Err(e) if is_miss(&e) => return Ok(Vec::new()),
         Err(e) => return Err(Error::Codec(e.to_string())),
     };
     let mut detections = Vec::new();
-    for candidate in candidates {
-        let bits = candidate.getBits();
-        let decoded = match qrcode_decoder::decode_bitmatrix_with_hints(bits, &hints) {
+    let mut remaining_retries = MAX_ALIGNMENT_RETRIES;
+    for mut candidate in candidates {
+        let mut decoded = qrcode_decoder::decode_bitmatrix_with_hints(candidate.getBits(), &hints);
+        if matches!(
+            decoded,
+            Err(Exceptions::ChecksumException(_) | Exceptions::FormatException(_))
+        ) && candidate.getPoints().len() == 4
+            && remaining_retries > 0
+        {
+            remaining_retries -= 1;
+            if let Some(resampled) = alignment::resample(matrix, &candidate)
+                && let Ok(result) =
+                    qrcode_decoder::decode_bitmatrix_with_hints(resampled.getBits(), &hints)
+            {
+                decoded = Ok(result);
+                candidate = resampled;
+            }
+        }
+        let decoded = match decoded {
             Ok(result) => result,
             Err(e) if is_miss(&e) => continue,
             Err(e) => return Err(Error::Codec(e.to_string())),
@@ -49,7 +68,7 @@ pub(crate) fn decode(pixels: Vec<u8>, width: u32, height: u32) -> Result<Vec<Det
             metadata.applyMirroredCorrection(&mut points);
         }
         let segments = decoded.getByteSegments().clone();
-        let version = (bits.getWidth() - 17) / 4;
+        let version = (candidate.getBits().getWidth() - 17) / 4;
         let backend_text = decoded.getText();
         let (payload_bytes, text) = if decoded.hasStructuredAppend() {
             (None, None)
