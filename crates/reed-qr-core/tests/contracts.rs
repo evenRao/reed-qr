@@ -4,6 +4,19 @@ use reed_qr_core::{
     Decoder, EncodeOptions, Error, FrameView, Limits, PayloadStatus, PixelFormat, encode_text,
 };
 
+const ALIGNMENT_FIXTURES: [(&[u8], &str, PayloadStatus); 2] = [
+    (
+        include_bytes!("fixtures/zxing-qrcode-1/14.png"),
+        "http://google.com/gwt/n?u=bluenile.com",
+        PayloadStatus::ExactBytes,
+    ),
+    (
+        include_bytes!("fixtures/zxing-qrcode-1/18.png"),
+        "Sean Owen\r\nsrowen@google.com\r\n917-364-2918\r\nhttp://awesome-thoughts.com",
+        PayloadStatus::TextOnly,
+    ),
+];
+
 fn independent_qr(payload: &[u8], byte_mode: bool) -> GrayImage {
     let code = if byte_mode {
         let mut bits = Bits::new(Version::Normal(3));
@@ -174,6 +187,124 @@ fn zxing_mixed_mode_fixtures_preserve_complete_text_and_partial_bytes() {
         assert!(result.payload_bytes.is_none(), "{name}");
         assert_eq!(result.byte_segments, segments, "{name}");
     }
+}
+
+#[test]
+fn zxing_alignment_fixtures_decode_as_images_and_packed_frames() {
+    let mut decoder = Decoder::default();
+    for (png, expected, status) in ALIGNMENT_FIXTURES {
+        let image = image::load_from_memory(png).unwrap();
+        let rgb = image.to_rgb8();
+        let gray = image.to_luma8();
+        let rgba = image.into_rgba8();
+        let mut bgra = rgba.as_raw().clone();
+        for pixel in bgra.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+
+        let check = |results: Vec<reed_qr_core::Detection>| {
+            let [result] = results.as_slice() else {
+                panic!("expected one detection, got {}", results.len());
+            };
+            assert_eq!(result.text.as_deref(), Some(expected));
+            assert_eq!(result.payload_status, status);
+            match status {
+                PayloadStatus::ExactBytes => {
+                    assert_eq!(result.payload_bytes.as_deref(), Some(expected.as_bytes()));
+                    assert_eq!(result.byte_segments, [expected.as_bytes()]);
+                }
+                PayloadStatus::TextOnly => {
+                    assert!(result.payload_bytes.is_none());
+                    assert_eq!(result.byte_segments.len(), 7);
+                }
+                PayloadStatus::Unsupported => unreachable!(),
+            }
+        };
+        check(decoder.decode_image(png).unwrap());
+        for (format, data) in [
+            (PixelFormat::Gray8, gray.as_raw().as_slice()),
+            (PixelFormat::Rgb24, rgb.as_raw()),
+            (PixelFormat::Rgba8, rgba.as_raw()),
+            (PixelFormat::Bgra8, &bgra),
+        ] {
+            check(
+                decoder
+                    .decode_frame(FrameView {
+                        data,
+                        width: rgb.width(),
+                        height: rgb.height(),
+                        row_stride: rgb.width() as usize * format.bytes_per_pixel(),
+                        format,
+                    })
+                    .unwrap(),
+            );
+        }
+    }
+}
+
+#[test]
+fn alignment_retry_recovers_a_symbol_alongside_a_first_pass_detection() {
+    let (missed, expected, _) = ALIGNMENT_FIXTURES[0];
+    let missed = image::load_from_memory(missed).unwrap().to_rgb8();
+    let control = image::load_from_memory(include_bytes!("fixtures/zxing-qrcode-1/2.png"))
+        .unwrap()
+        .to_rgb8();
+    let mut combined = image::RgbImage::new(missed.width() + control.width(), missed.height());
+    image::imageops::replace(&mut combined, &missed, 0, 0);
+    image::imageops::replace(&mut combined, &control, i64::from(missed.width()), 0);
+
+    let results = Decoder::default()
+        .decode_frame(FrameView {
+            data: combined.as_raw(),
+            width: combined.width(),
+            height: combined.height(),
+            row_stride: combined.width() as usize * 3,
+            format: PixelFormat::Rgb24,
+        })
+        .unwrap();
+    let mut texts: Vec<_> = results
+        .iter()
+        .map(|result| result.text.as_deref())
+        .collect();
+    texts.sort_unstable();
+    assert_eq!(
+        texts,
+        [
+            Some(r"MEBKM:URL:http\://en.wikipedia.org/wiki/Main_Page;;"),
+            Some(expected)
+        ]
+    );
+}
+
+#[test]
+fn finder_and_alignment_patterns_without_valid_codewords_are_an_ordinary_miss() {
+    let code = QrCode::with_version(b"CORRUPTED DATA", Version::Normal(3), EcLevel::M).unwrap();
+    let mut image = render_qr(&code);
+    let function_modules = rxing::qrcode::common::Version::getVersionForNumber(3)
+        .unwrap()
+        .buildFunctionPattern()
+        .unwrap();
+    // Keep all QR function modules and erase all data and error-correction modules.
+    for y in 0..code.width() as u32 {
+        for x in 0..code.width() as u32 {
+            if !function_modules.get(x, y) {
+                for dy in 0..6 {
+                    for dx in 0..6 {
+                        image.put_pixel((x + 4) * 6 + dx, (y + 4) * 6 + dy, image::Luma([255]));
+                    }
+                }
+            }
+        }
+    }
+    assert!(decode(&image).is_empty());
+    let mut png = std::io::Cursor::new(Vec::new());
+    image.write_to(&mut png, ImageFormat::Png).unwrap();
+    assert!(
+        Decoder::default()
+            .decode_image(png.get_ref())
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]

@@ -48,6 +48,18 @@ def test_binary_payload_is_bytes_without_corrupted_text():
     assert result.text is None
 
 
+def test_structured_append_parts_do_not_claim_complete_payloads():
+    sequence = segno.make_sequence("partial payload " * 5, error="m", symbol_count=2, mode="byte")
+    for symbol in sequence:
+        png = BytesIO()
+        symbol.save(png, kind="png", scale=6, border=4)
+        (result,) = decode_image(png.getvalue())
+        assert result.payload_status is PayloadStatus.UNSUPPORTED
+        assert result.payload_bytes is None
+        assert result.text is None
+        assert result.byte_segments
+
+
 @pytest.mark.parametrize("correction", list(ErrorCorrection))
 def test_generation_and_frame_decoding(correction):
     image = encode_text("Hello, 世界", options=EncodeOptions(error_correction=correction))
