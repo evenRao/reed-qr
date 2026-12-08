@@ -518,7 +518,7 @@ Rust 1.99.1. Add it to an application:
 ```sh
 cargo new qr-demo
 cd qr-demo
-cargo add reed-qr-core@0.1.2
+cargo add reed-qr-core@0.1.3
 ```
 
 Replace `src/main.rs` with:
