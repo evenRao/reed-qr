@@ -16,7 +16,7 @@ Requires Rust **1.99 or newer**. Add the crate from crates.io:
 ```sh
 cargo new qr-demo
 cd qr-demo
-cargo add reed-qr-core@0.1.2
+cargo add reed-qr-core@0.1.3
 ```
 
 To use a source checkout, add a path dependency instead:
