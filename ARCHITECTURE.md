@@ -22,12 +22,14 @@ boundary and returns a grayscale image and PNG bytes.
 
 | Component | Responsibility |
 | --- | --- |
-| `crates/reed-qr-core` | Frame validation, grayscale conversion, PNG/JPEG loading, encoding, codec adaptation and result fidelity |
+| `crates/reed-qr-core` | Frame validation, grayscale conversion, PNG/JPEG loading, encoding, symbol location and sampling, payload text and result fidelity |
 | `crates/reed-qr-python` | Private native extension, Python exceptions, buffer ownership and interpreter detachment |
 | `python/reed_qr` | Typed public API, asynchronous scheduling, duplicate suppression and event delivery |
 | `python/reed_qr/integrations/livekit.py` | Selected-track readers, RTC event reconciliation and source identity |
 
 The core enables only rxing QR encoding/decoding and image PNG/JPEG support.
+The core has its own binarizer and finder-pattern search, which are tested to match
+rxing's results; rxing groups and samples the patterns and corrects errors.
 Codec types stay private. `qrcode` and Segno are independent test encoders.
 
 ## Ownership and scheduling
@@ -46,14 +48,39 @@ Shutdown stops admission, drops pending work, waits for active native calls, and
 closes readers and workers. Native decoding is not forcibly interrupted. See the
 [streaming contract](docs/streaming.md) for queue, failure and cancellation semantics.
 
+## Decode retries
+
+The core searches an image in passes and stops at the first one that finds a symbol,
+so retries do not add symbols to a frame that already has a detection:
+
+1. Dark modules on a light background, at full size.
+2. The same with inverted luminance.
+3. Half size in the original polarity. Averaging 2×2 pixels suppresses noise.
+4. A sharpened copy, which separates modules that blur into each other. This pass is
+   skipped for images that are blank, very noisy, or detailed without a finder pattern.
+
+Landmarks are always in full-size coordinates.
+
+Within a pass, a located symbol is first read as a flat one. If that fails, its module
+grid is followed outwards from the finder patterns, using the boundaries between dark
+and light modules. This also gives the size of a symbol whose surface is bent. The
+colors are then read by a small linear filter that is fitted to the symbol's own
+fixed patterns, which corrects for blur and uneven light. A symbol is dropped if its
+fixed patterns do not match. Limits on failed candidates and on followed symbols bound
+the work for one image. A candidate that fails never fails the image.
+
 ## Payloads
 
 rxing raw result bytes contain QR codewords and are not treated as application
 payload bytes. The core verifies byte-mode payloads, optionally with ECI, before
-exposing complete `payload_bytes`. Numeric and alphanumeric data can return
-text when mixed with ASCII byte segments without ECI or valid UTF-8 segments
-with UTF-8 ECI. Mixed modes retain individual byte segments as partial data.
-Structured append retains available segments without a complete payload.
+exposing complete `payload_bytes`. Mixed modes retain individual byte segments as
+partial data. Structured append retains available segments without a complete payload.
+
+Text comes from the character set that a symbol declares, decoded strictly. Kanji
+mode is Shift_JIS and Hanzi mode is GB 2312 by definition. Byte-mode payloads without
+ECI are read as UTF-8, or as Shift_JIS when they contain sequences that are unlikely
+in other encodings. In mixed modes, byte segments without ECI must be ASCII, or valid
+Shift_JIS next to Kanji mode. Anything else gives no text.
 
 Landmarks identify detector points; the API does not infer four outer corners.
 Application actions remain outside the codec and scanner.

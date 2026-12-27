@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use crate::Error;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -63,7 +65,7 @@ pub struct FrameView<'a> {
     pub format: PixelFormat,
 }
 
-impl FrameView<'_> {
+impl<'a> FrameView<'a> {
     pub fn validate(&self, limits: &Limits) -> Result<(), Error> {
         limits.check_dimensions(self.width, self.height)?;
         if self.data.len() > limits.max_frame_bytes {
@@ -91,34 +93,35 @@ impl FrameView<'_> {
         Ok(())
     }
 
-    pub(crate) fn grayscale(&self, limits: &Limits) -> Result<Vec<u8>, Error> {
+    pub(crate) fn grayscale(&self, limits: &Limits) -> Result<Cow<'a, [u8]>, Error> {
         self.validate(limits)?;
         let width = self.width as usize;
         let bpp = self.format.bytes_per_pixel();
-        let mut pixels = Vec::with_capacity(width * self.height as usize);
-        for y in 0..self.height as usize {
-            let row = &self.data[y * self.row_stride..y * self.row_stride + width * bpp];
-            for pixel in row.chunks_exact(bpp) {
-                let gray = match self.format {
-                    PixelFormat::Gray8 => pixel[0],
-                    PixelFormat::Rgb24 | PixelFormat::Rgba8 => {
-                        ((77 * u32::from(pixel[0])
-                            + 150 * u32::from(pixel[1])
-                            + 29 * u32::from(pixel[2])
-                            + 128)
-                            >> 8) as u8
-                    }
-                    PixelFormat::Bgra8 => {
-                        ((77 * u32::from(pixel[2])
-                            + 150 * u32::from(pixel[1])
-                            + 29 * u32::from(pixel[0])
-                            + 128)
-                            >> 8) as u8
-                    }
-                };
-                pixels.push(gray);
+        let height = self.height as usize;
+        if self.format == PixelFormat::Gray8 && self.row_stride == width {
+            return Ok(Cow::Borrowed(&self.data[..width * height]));
+        }
+        let mut pixels = Vec::with_capacity(width * height);
+        for y in 0..height {
+            let start = y * self.row_stride;
+            let row = &self.data[start..start + width * bpp];
+            match self.format {
+                PixelFormat::Gray8 => pixels.extend_from_slice(row),
+                PixelFormat::Rgb24 => {
+                    pixels.extend(row.as_chunks().0.iter().map(|&[r, g, b]| luma(r, g, b)));
+                }
+                PixelFormat::Rgba8 => {
+                    pixels.extend(row.as_chunks().0.iter().map(|&[r, g, b, _]| luma(r, g, b)));
+                }
+                PixelFormat::Bgra8 => {
+                    pixels.extend(row.as_chunks().0.iter().map(|&[b, g, r, _]| luma(r, g, b)));
+                }
             }
         }
-        Ok(pixels)
+        Ok(Cow::Owned(pixels))
     }
+}
+
+fn luma(red: u8, green: u8, blue: u8) -> u8 {
+    ((77 * u32::from(red) + 150 * u32::from(green) + 29 * u32::from(blue) + 128) >> 8) as u8
 }

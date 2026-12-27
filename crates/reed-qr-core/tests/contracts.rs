@@ -1,8 +1,12 @@
 use image::{GrayImage, ImageFormat};
-use qrcode::{Color, EcLevel, QrCode, Version, bits::Bits};
-use reed_qr_core::{
-    Decoder, EncodeOptions, Error, FrameView, Limits, PayloadStatus, PixelFormat, encode_text,
+use qrcode::{
+    Color, EcLevel, QrCode, Version, bits::Bits, canvas::Canvas, ec::construct_codewords,
 };
+use reed_qr_core::{
+    Decoder, Detection, EncodeOptions, Error, FrameView, Limits, PayloadStatus, PixelFormat,
+    encode_text,
+};
+use rxing::common::{PerspectiveTransform, Quadrilateral};
 
 const ALIGNMENT_FIXTURES: [(&[u8], &str, PayloadStatus); 2] = [
     (
@@ -30,7 +34,10 @@ fn independent_qr(payload: &[u8], byte_mode: bool) -> GrayImage {
 }
 
 fn render_qr(code: &QrCode) -> GrayImage {
-    let modules = code.width();
+    render_modules(&code.to_colors(), code.width())
+}
+
+fn render_modules(colors: &[Color], modules: usize) -> GrayImage {
     let scale = 6;
     let side = (modules + 8) * scale;
     GrayImage::from_fn(side as u32, side as u32, |x, y| {
@@ -40,9 +47,45 @@ fn render_qr(code: &QrCode) -> GrayImage {
             && my >= 4
             && mx < modules + 4
             && my < modules + 4
-            && code[(mx - 4, my - 4)] == Color::Dark;
+            && colors[(my - 4) * modules + mx - 4] == Color::Dark;
         image::Luma([if dark { 0 } else { 255 }])
     })
+}
+
+// Encodes (value, bit count) fields as they are, including modes that encoders reject.
+fn raw_qr(fields: &[(u32, u32)]) -> GrayImage {
+    let version = Version::Normal(3);
+    let mut data = vec![0u8; 44];
+    let bits = fields
+        .iter()
+        .flat_map(|&(value, count)| (0..count).rev().map(move |bit| value >> bit & 1));
+    for (index, bit) in bits.enumerate() {
+        data[index / 8] |= (bit as u8) << (7 - index % 8);
+    }
+    let (data, correction) = construct_codewords(&data, version, EcLevel::M).unwrap();
+    let mut canvas = Canvas::new(version, EcLevel::M);
+    canvas.draw_all_functional_patterns();
+    canvas.draw_data(&data, &correction);
+    render_modules(&canvas.apply_best_mask().into_colors(), 29)
+}
+
+// Fills an image of the same size from the given source positions.
+fn remap(image: &GrayImage, source: impl Fn(f32, f32) -> (f32, f32)) -> GrayImage {
+    GrayImage::from_fn(image.width(), image.height(), |x, y| {
+        let (x, y) = source(x as f32, y as f32);
+        let (x, y) = (x.round(), y.round());
+        if x >= 0.0 && y >= 0.0 && x < image.width() as f32 && y < image.height() as f32 {
+            *image.get_pixel(x as u32, y as u32)
+        } else {
+            image::Luma([255])
+        }
+    })
+}
+
+// Moves every pixel along two waves, like a print on creased paper.
+fn wave(x: f32, y: f32, amplitude: f32, wavelength: f32) -> (f32, f32) {
+    let shift = |position: f32| amplitude * (position * std::f32::consts::TAU / wavelength).sin();
+    (x + shift(y), y + shift(x))
 }
 
 fn decode(image: &GrayImage) -> Vec<reed_qr_core::Detection> {
@@ -55,6 +98,41 @@ fn decode(image: &GrayImage) -> Vec<reed_qr_core::Detection> {
             format: PixelFormat::Gray8,
         })
         .unwrap()
+}
+
+fn inverted(image: &GrayImage) -> GrayImage {
+    let mut image = image.clone();
+    image::imageops::invert(&mut image);
+    image
+}
+
+// Repeatable, approximately Gaussian sensor noise.
+fn add_noise(image: &GrayImage, sigma: f32, seed: u64) -> GrayImage {
+    let mut state = seed;
+    let mut uniform = || {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        ((z ^ (z >> 31)) >> 40) as f32 / (1u64 << 24) as f32
+    };
+    let mut noisy = image.clone();
+    for pixel in noisy.pixels_mut() {
+        let normal = (0..12).map(|_| uniform()).sum::<f32>() - 6.0;
+        pixel[0] = (f32::from(pixel[0]) + sigma * normal).clamp(0.0, 255.0) as u8;
+    }
+    noisy
+}
+
+fn assert_landmarks_match(actual: &Detection, expected: &Detection, tolerance: f32) {
+    assert_eq!(actual.landmarks.len(), expected.landmarks.len());
+    for (a, b) in actual.landmarks.iter().zip(&expected.landmarks) {
+        assert_eq!(a.kind, b.kind);
+        assert!(
+            (a.x - b.x).abs() <= tolerance && (a.y - b.y).abs() <= tolerance,
+            "{a:?} is not within {tolerance} pixels of {b:?}"
+        );
+    }
 }
 
 #[test]
@@ -358,8 +436,74 @@ fn packed_pixel_formats_honor_row_padding() {
 }
 
 #[test]
+fn light_on_dark_symbols_decode_in_every_rotation() {
+    for text in ["1234567890", "REED QR 2026", "Hello, 世界 🦀"] {
+        let mut image = independent_qr(text.as_bytes(), false);
+        for _ in 0..4 {
+            let expected = decode(&image);
+            let results = decode(&inverted(&image));
+            assert_eq!(results.len(), 1, "payload {text}");
+            assert_eq!(results[0].text.as_deref(), Some(text));
+            assert_eq!(results[0].payload_status, expected[0].payload_status);
+            assert_landmarks_match(&results[0], &expected[0], 1.0);
+            image = image::imageops::rotate90(&image);
+        }
+    }
+}
+
+#[test]
+fn light_on_dark_payload_bytes_are_exact_through_images_and_frames() {
+    let binary = b"\x00\xff\x80\xc0\xafREED\x00\xfe";
+    let image = inverted(&independent_qr(binary, true));
+    let mut png = std::io::Cursor::new(Vec::new());
+    image.write_to(&mut png, ImageFormat::Png).unwrap();
+    for results in [
+        decode(&image),
+        Decoder::default().decode_image(png.get_ref()).unwrap(),
+    ] {
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].payload_bytes.as_deref(), Some(binary.as_slice()));
+        assert_eq!(results[0].payload_status, PayloadStatus::ExactBytes);
+        assert!(results[0].text.is_none());
+    }
+}
+
+#[test]
+fn heavily_noisy_symbols_decode_with_full_size_landmarks() {
+    let symbol = independent_qr(b"NOISY FRAME", false);
+    // Odd dimensions and an off-center symbol also check the coordinate scaling.
+    let mut clean = GrayImage::from_pixel(
+        symbol.width() + 41,
+        symbol.height() + 23,
+        image::Luma([255]),
+    );
+    image::imageops::replace(&mut clean, &symbol, 33, 14);
+    let expected = decode(&clean);
+    for seed in 0..8 {
+        let results = decode(&add_noise(&clean, 55.0, seed));
+        assert_eq!(results.len(), 1, "seed {seed}");
+        assert_eq!(results[0].text.as_deref(), Some("NOISY FRAME"));
+        assert_landmarks_match(&results[0], &expected[0], 3.0);
+    }
+}
+
+#[test]
+fn noise_without_a_symbol_is_an_ordinary_miss_at_any_size() {
+    let sizes = (1..=48)
+        .map(|n| (n, n))
+        .chain([(1, 200), (200, 1), (41, 83), (320, 240)]);
+    for (seed, (width, height)) in sizes.enumerate() {
+        let gray = GrayImage::from_pixel(width, height, image::Luma([128]));
+        let noisy = add_noise(&gray, 90.0, seed as u64);
+        assert!(decode(&noisy).is_empty(), "{width}x{height}");
+    }
+}
+
+#[test]
 fn blank_frame_is_an_ordinary_miss() {
-    assert!(decode(&GrayImage::from_pixel(128, 128, image::Luma([255]))).is_empty());
+    for value in [0, 128, 255] {
+        assert!(decode(&GrayImage::from_pixel(128, 128, image::Luma([value]))).is_empty());
+    }
 }
 
 #[test]
@@ -476,4 +620,204 @@ fn generation_preserves_quiet_zone_and_rejects_bad_settings() {
         ),
         Err(Error::ResourceLimit(_))
     ));
+}
+
+#[test]
+fn undeclared_shift_jis_is_read_as_text_and_keeps_its_bytes() {
+    for (bytes, expected) in [
+        (
+            b"\x82\xb1\x82\xf1\x82\xc9\x82\xbf\x82\xcd\x90\xa2\x8a\x45".as_slice(),
+            "こんにちは世界",
+        ),
+        (b"\x93\x8c\x8b\x9e\x93\x73\x8d\x60\x8b\xe6", "東京都港区"),
+        (b"\xc3\xbd\xc4\xc3\xde\xb0\xc0", "ﾃｽﾄﾃﾞｰﾀ"),
+        (
+            b"\x8f\xa4\x95\x69\x41\x2d\x31\x32\x20\xb6\xde\xd7\xbd",
+            "商品A-12 ｶﾞﾗｽ",
+        ),
+    ] {
+        let result = decode(&independent_qr(bytes, true)).remove(0);
+        assert_eq!(result.text.as_deref(), Some(expected));
+        assert_eq!(result.payload_bytes.as_deref(), Some(bytes));
+        assert_eq!(result.payload_status, PayloadStatus::ExactBytes);
+    }
+}
+
+#[test]
+fn undeclared_text_in_other_legacy_encodings_is_not_guessed() {
+    for (encoding, bytes) in [
+        ("ISO 8859-1", b"Gr\xf6\xdfe caf\xe9".as_slice()),
+        ("windows-1252", b"it\x92s \x93fine\x94"),
+        ("windows-1251", b"\xcf\xf0\xe8\xe2\xe5\xf2"),
+        ("ISO 8859-7", b"\xca\xe1\xeb\xe7\xec\xdd\xf1\xe1"),
+        ("KOI8-R", b"\xf0\xd2\xc9\xd7\xc5\xd4 \xcd\xc9\xd2"),
+        ("GBK", b"\xc4\xe3\xba\xc3\xa3\xac\xca\xc0\xbd\xe7"),
+        ("Big5", b"\xa7A\xa6n\xa5@\xac\xc9"),
+        ("EUC-KR", b"\xbe\xc8\xb3\xe7\xc7\xcf\xbc\xbc\xbf\xe4"),
+        ("EUC-JP", b"\xa4\xb3\xa4\xf3\xa4\xcb\xa4\xc1\xa4\xcf"),
+    ] {
+        let result = decode(&independent_qr(bytes, true)).remove(0);
+        assert_eq!(result.text, None, "{encoding}");
+        assert_eq!(result.payload_bytes.as_deref(), Some(bytes), "{encoding}");
+        assert_eq!(result.payload_status, PayloadStatus::ExactBytes);
+    }
+}
+
+#[test]
+fn declared_character_sets_are_decoded_strictly() {
+    for (eci, bytes, expected) in [
+        (3, b"caf\xe9".as_slice(), Some("café")),
+        (3, b"\xff\xfe\xe9", Some("ÿþé")),
+        (20, b"\x93\x8c\x8b\x9e", Some("東京")),
+        (26, "世界".as_bytes(), Some("世界")),
+        (26, b"\xff\xfe", None),
+    ] {
+        let mut bits = Bits::new(Version::Normal(3));
+        bits.push_eci_designator(eci).unwrap();
+        bits.push_byte_data(bytes).unwrap();
+        bits.push_terminator(EcLevel::M).unwrap();
+        let code = QrCode::with_bits(bits, EcLevel::M).unwrap();
+        let result = decode(&render_qr(&code)).remove(0);
+        assert_eq!(result.text.as_deref(), expected, "ECI {eci}");
+        assert_eq!(result.payload_bytes.as_deref(), Some(bytes), "ECI {eci}");
+    }
+}
+
+#[test]
+fn kanji_and_hanzi_modes_are_read_alongside_byte_segments() {
+    let mut bits = Bits::new(Version::Normal(3));
+    bits.push_kanji_data(b"\x93\x8c\x8b\x9e").unwrap();
+    bits.push_byte_data(b"\x81\x40\xc3\xbd\xc4").unwrap();
+    bits.push_terminator(EcLevel::M).unwrap();
+    let kanji = render_qr(&QrCode::with_bits(bits, EcLevel::M).unwrap());
+    // Byte mode "A:", then Hanzi mode, subset 1, with 中国 (GB 2312 D6D0 B9FA).
+    let hanzi = raw_qr(&[
+        (0b0100, 4),
+        (2, 8),
+        (0x413a, 16),
+        (0b1101, 4),
+        (1, 4),
+        (2, 8),
+        ((0xd6 - 0xa6) * 0x60 + (0xd0 - 0xa1), 13),
+        ((0xb9 - 0xa6) * 0x60 + (0xfa - 0xa1), 13),
+        (0, 4),
+    ]);
+    for (image, text, segment) in [
+        (kanji, "東京　ﾃｽﾄ", b"\x81\x40\xc3\xbd\xc4".as_slice()),
+        (hanzi, "A:中国", b"A:"),
+    ] {
+        let result = decode(&image).remove(0);
+        assert_eq!(result.text.as_deref(), Some(text));
+        assert_eq!(result.byte_segments, [segment]);
+        assert!(result.payload_bytes.is_none());
+        assert_eq!(result.payload_status, PayloadStatus::TextOnly);
+    }
+}
+
+#[test]
+fn a_symbol_with_an_undefined_mode_does_not_hide_its_neighbor() {
+    let undefined = raw_qr(&[(0b1100, 4), (0, 8)]);
+    assert!(decode(&undefined).is_empty());
+
+    let readable = independent_qr(b"NEIGHBOR", false);
+    let mut frame = GrayImage::from_pixel(
+        undefined.width() + readable.width(),
+        undefined.height().max(readable.height()),
+        image::Luma([255]),
+    );
+    image::imageops::replace(&mut frame, &undefined, 0, 0);
+    image::imageops::replace(&mut frame, &readable, i64::from(undefined.width()), 0);
+    let results = decode(&frame);
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].text.as_deref(), Some("NEIGHBOR"));
+}
+
+fn dense_symbol() -> (GrayImage, &'static str) {
+    let text = "https://example.com/a/print/on/creased/paper?item=2026&copy=0042";
+    let code = QrCode::with_version(text, Version::Normal(6), EcLevel::L).unwrap();
+    (render_qr(&code), text)
+}
+
+#[test]
+fn bent_symbols_are_read_with_landmarks_on_the_bent_surface() {
+    let (image, text) = dense_symbol();
+    let flat = decode(&image).remove(0);
+    for (amplitude, wavelength) in [
+        (2.0, 150.0),
+        (5.0, 150.0),
+        (6.0, 200.0),
+        (8.0, 250.0),
+        (12.0, 400.0),
+    ] {
+        let bent = remap(&image, |x, y| wave(x, y, amplitude, wavelength));
+        for image in [inverted(&bent), bent] {
+            let results = decode(&image);
+            assert_eq!(results.len(), 1, "{amplitude} px over {wavelength} px");
+            assert_eq!(results[0].text.as_deref(), Some(text));
+            assert_eq!(results[0].landmarks.len(), 4);
+            for (actual, expected) in results[0].landmarks.iter().zip(&flat.landmarks) {
+                let (x, y) = wave(actual.x, actual.y, amplitude, wavelength);
+                assert_eq!(actual.kind, expected.kind);
+                assert!(
+                    (x - expected.x).hypot(y - expected.y) < 3.0,
+                    "{actual:?} is off the surface at {amplitude} px over {wavelength} px"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn blurred_symbols_are_read() {
+    let (image, text) = dense_symbol();
+    // The standard deviation is over half the width of a module.
+    let blurred = image::imageops::blur(&image, 3.4);
+    for image in [inverted(&blurred), blurred] {
+        let results = decode(&image);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].text.as_deref(), Some(text));
+    }
+}
+
+#[test]
+fn strongly_tilted_symbols_are_read() {
+    let (symbol, text) = dense_symbol();
+    let side = symbol.width() as f32;
+    // Opposite sides differ clearly in length.
+    let outline = [(20.0, 20.0), (251.0, 24.0), (205.0, 227.0), (18.0, 190.0)];
+    let to_symbol = PerspectiveTransform::quadrilateralToQuadrilateral(
+        Quadrilateral::from(outline.map(|(x, y)| rxing::point(x, y))),
+        Quadrilateral::rectangle_from_xy(0.0, side, 0.0, side, None),
+    )
+    .unwrap();
+    let tilted = remap(&symbol, |x, y| {
+        let point = to_symbol.transform_point(rxing::point(x + 0.5, y + 0.5));
+        (point.x - 0.5, point.y - 0.5)
+    });
+    for image in [image::imageops::rotate90(&tilted), tilted] {
+        let results = decode(&image);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].text.as_deref(), Some(text));
+    }
+}
+
+#[test]
+fn every_symbol_on_a_sheet_is_read() {
+    let (columns, rows) = (9, 6);
+    let label = |index: u32| format!("LABEL {index:04}");
+    let tile = independent_qr(label(0).as_bytes(), false).width();
+    let mut sheet = GrayImage::new(columns * tile, rows * tile);
+    for index in 0..columns * rows {
+        image::imageops::replace(
+            &mut sheet,
+            &independent_qr(label(index).as_bytes(), false),
+            i64::from(index % columns * tile),
+            i64::from(index / columns * tile),
+        );
+    }
+    for sheet in [inverted(&sheet), sheet] {
+        let mut texts: Vec<_> = decode(&sheet).into_iter().filter_map(|r| r.text).collect();
+        texts.sort();
+        assert_eq!(texts, (0..columns * rows).map(label).collect::<Vec<_>>());
+    }
 }
