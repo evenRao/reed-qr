@@ -34,7 +34,7 @@ Code 128, are not supported.
 | Optional adapter | `reed_qr.integrations.livekit` | Track readers for LiveKit RTC |
 | Rust library | `reed-qr-core` / `reed_qr_core` | Synchronous QR processing without Python |
 
-The API is experimental in the `0.1.x` series. Review
+The API is experimental. Review
 [result fidelity](#6-understand-detection-results) and
 [limits](#11-limits-and-operational-behavior) before building actions around detections.
 
@@ -523,7 +523,7 @@ Rust 1.99.1. Add it to an application:
 ```sh
 cargo new qr-demo
 cd qr-demo
-cargo add reed-qr-core@0.1.3
+cargo add reed-qr-core@1.1.0
 ```
 
 Replace `src/main.rs` with:
