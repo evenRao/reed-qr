@@ -1,11 +1,17 @@
 #![doc = include_str!("../README.md")]
 
 mod alignment;
+mod binarize;
 mod codec;
 mod encode;
+mod equalize;
 mod error;
+mod finder;
 mod frame;
+mod payload;
 mod result;
+mod sharpen;
+mod track;
 
 use image::{ImageFormat, ImageReader};
 use std::io::Cursor;
@@ -26,7 +32,7 @@ impl Decoder {
     }
 
     pub fn decode_frame(&mut self, frame: FrameView<'_>) -> Result<Vec<Detection>, Error> {
-        codec::decode(frame.grayscale(&self.limits)?, frame.width, frame.height)
+        codec::decode(&frame.grayscale(&self.limits)?, frame.width, frame.height)
     }
 
     pub fn decode_image(&mut self, encoded: &[u8]) -> Result<Vec<Detection>, Error> {
@@ -55,6 +61,6 @@ impl Decoder {
             .decode()
             .map_err(|e| Error::ImageDecode(e.to_string()))?
             .into_luma8();
-        codec::decode(gray.into_raw(), width, height)
+        codec::decode(gray.as_raw(), width, height)
     }
 }

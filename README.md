@@ -34,7 +34,7 @@ Code 128, are not supported.
 | Optional adapter | `reed_qr.integrations.livekit` | Track readers for LiveKit RTC |
 | Rust library | `reed-qr-core` / `reed_qr_core` | Synchronous QR processing without Python |
 
-The API is experimental in the `0.1.x` series. Review
+The API is experimental. Review
 [result fidelity](#6-understand-detection-results) and
 [limits](#11-limits-and-operational-behavior) before building actions around detections.
 
@@ -345,6 +345,11 @@ Use `payload_status.value` when serializing the status as a string:
 
 Mixed-mode byte segments represent only part of the payload.
 
+Text is returned when the symbol declares a supported character set and the bytes
+are valid in it. Bytes without a declaration are read as UTF-8, or as Shift_JIS when
+the content is distinctly Japanese. Shift_JIS is an inference; use `payload_bytes`
+when the original data matters. Other undeclared encodings give no text.
+
 A successful scan does not authorize opening a URL, executing a command, or
 completing a transaction. Validate decoded content against the application's
 expected format and authorization rules.
@@ -518,7 +523,7 @@ Rust 1.99.1. Add it to an application:
 ```sh
 cargo new qr-demo
 cd qr-demo
-cargo add reed-qr-core@0.1.3
+cargo add reed-qr-core@1.1.0
 ```
 
 Replace `src/main.rs` with:
@@ -576,6 +581,12 @@ For a scanner, pass options through `ScannerConfig(decode_options=options)`.
 Frame layout and arithmetic bounds remain validated. These limits bound toolkit
 inputs and retention; they do not establish a hard process-memory cap or control
 buffering in upstream SDKs.
+
+Light-on-dark, noisy and blurred images are retried only when the first pass finds
+nothing, and bent codes only when a located code cannot be read as flat. An image or
+frame without a readable code therefore takes longer than one that decodes on the
+first pass; allow for this when choosing a sampling rate. When one frame mixes
+polarities, only the dark-on-light codes are returned.
 
 Synchronous calls release the GIL during native processing and still block their
 calling thread. Use `Scanner` for event-loop applications. Real-camera accuracy,

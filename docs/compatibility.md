@@ -29,11 +29,12 @@ and a restricted Windows PATH so unrelated SDK DLLs cannot mask missing imports.
 The source archive and Cargo package also pass license and package-content checks.
 A wheel rebuilt from the source archive passed all three clean-install workflows.
 
-The test suite covers independent QR generation, UTF-8 and binary payloads,
-rotations, multiple symbols, packed pixel layouts, image loading and resource
-limits. Scanner tests cover overload, sampling, duplicate suppression, stale
-frames, source replacement, cancellation and shutdown. RTC tests cover selected
-tracks, reconnect events, participant departure and reader failures.
+The test suite covers independent QR generation, UTF-8 and binary payloads, declared
+and undeclared character sets, rotations, light-on-dark, noisy, blurred, tilted and
+bent symbols, multiple symbols, packed pixel layouts, image loading and resource
+limits. Scanner tests cover overload, sampling, duplicate suppression, stale frames,
+source replacement, cancellation and shutdown. RTC tests cover selected tracks,
+reconnect events, participant departure and reader failures.
 
 Local integration checks with LiveKit RTC 1.1.21 and 1.2.0 exercised generated 720p video
 through an actual server, a bounded scan function, and the updated Rust decoder.

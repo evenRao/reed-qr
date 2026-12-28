@@ -21,9 +21,11 @@ from reed_qr import (
 )
 
 
-def independent_png(content, **kwargs):
+def independent_png(content, *, dark="black", light="white", **kwargs):
     output = BytesIO()
-    segno.make_qr(content, error="m", **kwargs).save(output, kind="png", scale=6, border=4)
+    segno.make_qr(content, error="m", **kwargs).save(
+        output, kind="png", scale=6, border=4, dark=dark, light=light
+    )
     return output.getvalue()
 
 
@@ -46,6 +48,15 @@ def test_binary_payload_is_bytes_without_corrupted_text():
     assert result.payload_bytes == payload
     assert result.byte_segments == (payload,)
     assert result.text is None
+
+
+def test_light_on_dark_codes_decode_from_images_and_frames():
+    image = encode_text("LIGHT ON DARK")
+    pixels = bytes(255 - value for value in image.pixels)
+    frame = Frame(pixels, image.width, image.height, image.width)
+    assert [d.text for d in decode_frame(frame)] == ["LIGHT ON DARK"]
+    png = independent_png("LIGHT ON DARK", dark="white", light="black")
+    assert [d.text for d in decode_image(png)] == ["LIGHT ON DARK"]
 
 
 def test_structured_append_parts_do_not_claim_complete_payloads():

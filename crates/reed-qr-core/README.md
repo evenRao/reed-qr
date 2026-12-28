@@ -16,7 +16,7 @@ Requires Rust **1.99 or newer**. Add the crate from crates.io:
 ```sh
 cargo new qr-demo
 cd qr-demo
-cargo add reed-qr-core@0.1.3
+cargo add reed-qr-core@1.1.0
 ```
 
 To use a source checkout, add a path dependency instead:
@@ -80,16 +80,22 @@ is a convenience for the generated image's own Gray8 buffer.
 ## 4. Handle results and limits
 
 The API is experimental. Encoding accepts nonempty UTF-8 text. Verified byte-mode
-symbols expose exact payload bytes. Numeric and alphanumeric data can be decoded
-as text, including when mixed with byte segments containing ASCII without ECI
-or valid UTF-8 with an explicit UTF-8 ECI. Mixed-mode byte segments represent
-only part of the payload. Structured append does not expose a complete payload.
+symbols expose exact payload bytes. Numeric, alphanumeric, Kanji and Hanzi data can
+be decoded as text, including when mixed with byte segments that contain ASCII or
+declare a supported character set with ECI. Byte-mode symbols without ECI are read
+as UTF-8, or as Shift_JIS when the content is distinctly Japanese. Mixed-mode byte
+segments represent only part of the payload. Structured append does not expose a complete payload.
 Detector landmarks are returned; four outer corners are not available.
 
 The default decoder allows 4096 pixels per dimension, 2,190,400 total pixels,
 8 MiB per packed frame and 16 MiB per encoded image. Default rendered QR output
 fits those limits; larger custom rendering may need explicit decoder limits.
 Frame layout and allocation bounds remain enforced.
+
+When the first pass finds nothing, decoding retries with inverted luminance for
+light-on-dark codes, at half size for noisy images, then sharpened for blurred ones.
+A located symbol that cannot be read as flat is read again as a bent or blurred one,
+within a fixed work limit. Misses therefore take longer than first-pass detections.
 
 A valid image/frame with no readable QR returns an empty vector; invalid input
 returns `Error`. Process all detections rather than relying on their ordering.
