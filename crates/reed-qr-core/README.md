@@ -16,7 +16,7 @@ Requires Rust **1.99 or newer**. Add the crate from crates.io:
 ```sh
 cargo new qr-demo
 cd qr-demo
-cargo add reed-qr-core@1.1.0
+cargo add reed-qr-core@1.1.1
 ```
 
 To use a source checkout, add a path dependency instead:
@@ -83,8 +83,9 @@ The API is experimental. Encoding accepts nonempty UTF-8 text. Verified byte-mod
 symbols expose exact payload bytes. Numeric, alphanumeric, Kanji and Hanzi data can
 be decoded as text, including when mixed with byte segments that contain ASCII or
 declare a supported character set with ECI. Byte-mode symbols without ECI are read
-as UTF-8, or as Shift_JIS when the content is distinctly Japanese. Mixed-mode byte
-segments represent only part of the payload. Structured append does not expose a complete payload.
+as UTF-8, or as Shift_JIS when they contain at least three full-width kana in a row.
+Other undeclared content gives no text. Mixed-mode byte segments represent only part
+of the payload. Structured append does not expose a complete payload.
 Detector landmarks are returned; four outer corners are not available.
 
 The default decoder allows 4096 pixels per dimension, 2,190,400 total pixels,

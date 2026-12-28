@@ -347,8 +347,10 @@ Mixed-mode byte segments represent only part of the payload.
 
 Text is returned when the symbol declares a supported character set and the bytes
 are valid in it. Bytes without a declaration are read as UTF-8, or as Shift_JIS when
-the content is distinctly Japanese. Shift_JIS is an inference; use `payload_bytes`
-when the original data matters. Other undeclared encodings give no text.
+they contain at least three full-width kana in a row. Both are inferences: a short word
+in another encoding can happen to be valid UTF-8. Use `payload_bytes` when the original
+data matters. Other undeclared encodings, including half-width kana and Shift_JIS
+without such a run, give no text because the same bytes can be words in Chinese or Korean.
 
 A successful scan does not authorize opening a URL, executing a command, or
 completing a transaction. Validate decoded content against the application's
@@ -523,7 +525,7 @@ Rust 1.99.1. Add it to an application:
 ```sh
 cargo new qr-demo
 cd qr-demo
-cargo add reed-qr-core@1.1.0
+cargo add reed-qr-core@1.1.1
 ```
 
 Replace `src/main.rs` with:
@@ -585,8 +587,9 @@ buffering in upstream SDKs.
 Light-on-dark, noisy and blurred images are retried only when the first pass finds
 nothing, and bent codes only when a located code cannot be read as flat. An image or
 frame without a readable code therefore takes longer than one that decodes on the
-first pass; allow for this when choosing a sampling rate. When one frame mixes
-polarities, only the dark-on-light codes are returned.
+first pass; allow for this when choosing a sampling rate. The first pass that finds a
+code ends the search, so a frame that mixes polarities returns the codes of only one,
+which is dark on light if any of those can be read.
 
 Synchronous calls release the GIL during native processing and still block their
 calling thread. Use `Scanner` for event-loop applications. Real-camera accuracy,

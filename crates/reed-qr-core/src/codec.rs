@@ -1,9 +1,14 @@
 use rxing::{
     DecodeHints, Exceptions, Point,
-    common::{BitMatrix, DecoderRXingResult, DetectorRXingResult},
+    common::{
+        BitMatrix, DecoderRXingResult, DetectorRXingResult,
+        cpp_essentials::ConcentricPattern,
+        reedsolomon::{PredefinedGenericGF, ReedSolomonDecoder},
+    },
     qrcode::{
+        common::ErrorCorrectionLevel,
         cpp_port::detector::{FinderPatternSet, GenerateFinderPatternSets, SampleQR},
-        decoder::{QRCodeDecoderMetaData, qrcode_decoder},
+        decoder::{BitMatrixParser, QRCodeDecoderMetaData, qrcode_decoder},
     },
 };
 
@@ -20,17 +25,31 @@ use crate::{
 // Bounds the work on frames with many false finder patterns.
 const MAX_FAILED_CANDIDATES: usize = 64;
 const MAX_FOLLOWED_SYMBOLS: usize = 12;
-// A larger symbol is still tried if it is the first.
+// A larger symbol is still tried unless most of this has been used.
 const MAX_FOLLOWED_MODULES: usize = 10_000;
 // Share of color changes per pixel, for telling blurred images from others.
 const BLURRED_DETAIL: f32 = 0.04;
 const NOISY_DETAIL: f32 = 0.25;
+const MAX_TILTED_SETS: usize = 3;
+const LARGEST_LIMITED_MODULES: u32 = 25;
 const MIN_SYMBOL_MODULES: u32 = 21;
 
 /// Remaining work for symbols that were located but not read as flat.
 struct Budget {
     symbols: usize,
     modules: usize,
+}
+
+impl Budget {
+    /// Reserves the work for one grid. A grid that exceeds what is left, such as that
+    /// of a very large symbol, may use up the rest if that is at least a quarter of the budget.
+    fn take(&mut self, modules: usize) -> bool {
+        if modules > self.modules && self.modules < MAX_FOLLOWED_MODULES / 4 {
+            return false;
+        }
+        self.modules = self.modules.saturating_sub(modules);
+        true
+    }
 }
 
 /// One rendering of the image to search.
@@ -155,9 +174,6 @@ fn half_size(pixels: &[u8], width: usize) -> Vec<u8> {
 }
 
 fn decode_view(view: &View, budget: &mut Budget) -> (Vec<Detection>, Summary) {
-    let mut detections = Vec::new();
-    let mut used = Vec::new();
-    let mut failures = 0;
     let Scan {
         mut patterns,
         detail,
@@ -166,32 +182,59 @@ fn decode_view(view: &View, budget: &mut Budget) -> (Vec<Detection>, Summary) {
         has_patterns: !patterns.is_empty(),
         detail,
     };
-    let mut sets = GenerateFinderPatternSets(&mut patterns);
-    if sets.is_empty() {
-        sets = tilted_sets(&patterns);
-    }
-    for set in &sets {
-        // The sets are ordered by plausibility and share patterns.
-        if [set.bl, set.tl, set.tr].iter().any(|p| used.contains(p)) {
-            continue;
-        }
-        let found = decode_flat(view.matrix, set).or_else(|| decode_bent(view, set, budget));
-        let Some(mut found) = found else {
-            failures += 1;
-            if failures == MAX_FAILED_CANDIDATES {
+    let mut search = Search::default();
+    // The sets are ordered by plausibility and share patterns.
+    let sets = GenerateFinderPatternSets(&mut patterns);
+    search.read(view, &sets, budget);
+    // What is left may belong to symbols that are tilted too far for this grouping.
+    patterns.retain(|pattern| !search.used.contains(pattern));
+    let mut tilted = tilted_sets(&patterns);
+    tilted.retain(|set| !sets.iter().any(|other| has_same_patterns(set, other)));
+    tilted.truncate(MAX_TILTED_SETS);
+    search.read(view, &tilted, budget);
+    (search.detections, summary)
+}
+
+fn has_same_patterns(a: &FinderPatternSet, b: &FinderPatternSet) -> bool {
+    [a.bl, a.tl, a.tr]
+        .iter()
+        .all(|p| [b.bl, b.tl, b.tr].contains(p))
+}
+
+/// The state of one pass over a view.
+#[derive(Default)]
+struct Search {
+    detections: Vec<Detection>,
+    /// Finder patterns of the symbols that were read.
+    used: Vec<ConcentricPattern>,
+    failures: usize,
+}
+
+impl Search {
+    fn read(&mut self, view: &View, sets: &[FinderPatternSet], budget: &mut Budget) {
+        for set in sets {
+            let patterns = [set.bl, set.tl, set.tr];
+            if patterns.iter().any(|p| self.used.contains(p)) {
+                continue;
+            }
+            if self.failures == MAX_FAILED_CANDIDATES {
                 break;
             }
-            continue;
-        };
-        used.extend([set.bl, set.tl, set.tr]);
-        if let Some(other) = found.decoded.getOther()
-            && let Some(metadata) = other.downcast_ref::<QRCodeDecoderMetaData>()
-        {
-            metadata.applyMirroredCorrection(&mut found.points);
+            let found = decode_flat(view.matrix, set).or_else(|| decode_bent(view, set, budget));
+            let Some(mut found) = found else {
+                self.failures += 1;
+                continue;
+            };
+            self.used.extend(patterns);
+            if let Some(other) = found.decoded.getOther()
+                && let Some(metadata) = other.downcast_ref::<QRCodeDecoderMetaData>()
+            {
+                metadata.applyMirroredCorrection(&mut found.points);
+            }
+            self.detections
+                .push(detection(&found.decoded, found.version, found.points));
         }
-        detections.push(detection(&found.decoded, found.version, found.points));
     }
-    (detections, summary)
 }
 
 /// Reads a symbol that lies flat in the image.
@@ -214,7 +257,7 @@ fn decode_flat(matrix: &BitMatrix, set: &FinderPatternSet) -> Option<Found> {
 
 /// Reads a symbol that is bent, blurred or unevenly lit.
 fn decode_bent(view: &View, set: &FinderPatternSet, budget: &mut Budget) -> Option<Found> {
-    if budget.symbols == 0 {
+    if budget.symbols == 0 || budget.modules == 0 {
         return None;
     }
     budget.symbols -= 1;
@@ -226,21 +269,26 @@ fn decode_bent(view: &View, set: &FinderPatternSet, budget: &mut Budget) -> Opti
         view.stiffness,
     )?;
     for &dimension in &symbol.dimensions {
-        if budget.modules == 0 {
-            break;
+        let before = budget.modules;
+        if !budget.take(dimension * dimension) {
+            continue;
         }
-        budget.modules = budget.modules.saturating_sub(dimension * dimension);
         let grid = symbol.grid(dimension);
         // A grid of the wrong size does not match the fixed patterns.
         let Some(bits) = equalize::read(view.original, &grid) else {
             continue;
         };
+        let Some(decoded) = decode_bits(&bits) else {
+            continue;
+        };
+        // Only failures count.
+        budget.modules = before;
         let mut points = finders.map(|f| f.p).to_vec();
         if dimension > MIN_SYMBOL_MODULES as usize {
             points.push(grid.at(dimension - 7, dimension - 7));
         }
         return Some(Found {
-            decoded: decode_bits(&bits)?,
+            decoded,
             version: (dimension as u32 - 17) / 4,
             points,
         });
@@ -253,15 +301,50 @@ fn decode_bits(bits: &BitMatrix) -> Option<DecoderRXingResult> {
         TryHarder: Some(true),
         ..Default::default()
     };
-    qrcode_decoder::decode_bitmatrix_with_hints(bits, &hints).ok()
+    let decoded = qrcode_decoder::decode_bitmatrix_with_hints(bits, &hints).ok()?;
+    is_reliable(bits, is_mirrored(&decoded))
+        .unwrap_or(false)
+        .then_some(decoded)
+}
+
+fn is_mirrored(decoded: &DecoderRXingResult) -> bool {
+    decoded
+        .getOther()
+        .is_some_and(|other| other.downcast_ref::<QRCodeDecoderMetaData>().is_some())
+}
+
+/// Checks the number of corrected codewords in the smallest symbols.
+///
+/// They have so few error correction codewords that damage can turn one payload into
+/// another. ISO/IEC 18004 therefore allows fewer corrections than would be possible,
+/// a limit that rxing does not apply. For other symbols both numbers are the same.
+fn is_reliable(bits: &BitMatrix, mirrored: bool) -> Result<bool, Exceptions> {
+    if bits.getWidth() > LARGEST_LIMITED_MODULES {
+        return Ok(true);
+    }
+    let mut parser = BitMatrixParser::new(bits.clone())?;
+    parser.setMirror(mirrored);
+    let version = parser.readVersion()?.getVersionNumber();
+    let level = parser.readFormatInformation()?.getErrorCorrectionLevel();
+    let (check_codewords, limit) = match (version, level) {
+        (1, ErrorCorrectionLevel::L) => (7, 2),
+        (1, ErrorCorrectionLevel::M) | (2, ErrorCorrectionLevel::L) => (10, 4),
+        _ => return Ok(true),
+    };
+    if mirrored {
+        parser.mirror();
+    }
+    // These symbols have a single block.
+    let mut codewords = parser.readCodewords()?;
+    let field = PredefinedGenericGF::QrCodeField256.into();
+    let corrected = ReedSolomonDecoder::new(field).decode(&mut codewords, check_codewords)?;
+    Ok(corrected <= limit)
 }
 
 fn detection(decoded: &DecoderRXingResult, version: u32, points: Vec<Point>) -> Detection {
     let segments = decoded.getByteSegments().clone();
     let (payload_bytes, text) = if decoded.hasStructuredAppend() {
         (None, None)
-    } else if segments.is_empty() {
-        (None, Some(decoded.getText().to_owned()))
     } else {
         match payload::read(decoded.getRawBytes(), version, &segments) {
             Some(payload) => (payload.is_bytes.then(|| segments.concat()), payload.text),
@@ -296,5 +379,29 @@ fn detection(decoded: &DecoderRXingResult, version: u32, points: Vec<Point>) -> 
             })
             .collect(),
         corners: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn work_on_failed_symbols_is_limited() {
+        let largest = 177 * 177;
+        let budget = |modules| Budget {
+            symbols: MAX_FOLLOWED_SYMBOLS,
+            modules,
+        };
+        // A symbol of any size can be tried first, and then nothing else.
+        let mut full = budget(MAX_FOLLOWED_MODULES);
+        assert!(full.take(largest));
+        assert!(!full.take(21 * 21));
+        // One small failure leaves enough for it, but a nearly spent budget does not.
+        let mut started = budget(MAX_FOLLOWED_MODULES);
+        assert!(started.take(29 * 29) && started.take(largest));
+        let mut nearly_spent = budget(MAX_FOLLOWED_MODULES / 4 - 1);
+        assert!(!nearly_spent.take(largest));
+        assert!(nearly_spent.take(21 * 21));
     }
 }

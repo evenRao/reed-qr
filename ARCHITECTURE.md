@@ -58,6 +58,7 @@ so retries do not add symbols to a frame that already has a detection:
 3. Half size in the original polarity. Averaging 2×2 pixels suppresses noise.
 4. A sharpened copy, which separates modules that blur into each other. This pass is
    skipped for images that are blank, very noisy, or detailed without a finder pattern.
+5. The sharpened copy with inverted luminance, if the second pass saw a finder pattern.
 
 Landmarks are always in full-size coordinates.
 
@@ -66,8 +67,18 @@ grid is followed outwards from the finder patterns, using the boundaries between
 and light modules. This also gives the size of a symbol whose surface is bent. The
 colors are then read by a small linear filter that is fitted to the symbol's own
 fixed patterns, which corrects for blur and uneven light. A symbol is dropped if its
-fixed patterns do not match. Limits on failed candidates and on followed symbols bound
-the work for one image. A candidate that fails never fails the image.
+fixed patterns do not match. A candidate that fails never fails the image.
+
+Finder patterns that are left over in a pass are grouped again with a wider tolerance,
+so a strongly tilted symbol is also found beside others.
+
+An image follows at most 12 symbols and spends at most 10,000 modules on those that
+cannot be read. One larger symbol may exceed the rest of that amount while at least a
+quarter of it is left. Symbols that are read do not count towards the modules.
+
+Version 1 symbols at levels L and M and version 2 symbols at level L are rejected if
+they needed more corrections than ISO/IEC 18004 allows. Damage beyond that limit can
+turn one payload into another without any other sign.
 
 ## Payloads
 
@@ -78,9 +89,10 @@ partial data. Structured append retains available segments without a complete pa
 
 Text comes from the character set that a symbol declares, decoded strictly. Kanji
 mode is Shift_JIS and Hanzi mode is GB 2312 by definition. Byte-mode payloads without
-ECI are read as UTF-8, or as Shift_JIS when they contain sequences that are unlikely
-in other encodings. In mixed modes, byte segments without ECI must be ASCII, or valid
-Shift_JIS next to Kanji mode. Anything else gives no text.
+ECI are read as UTF-8, or as Shift_JIS when they contain a run of at least three
+full-width kana, whose bytes are invalid or rare in the other common encodings. In
+mixed modes, byte segments without ECI must be ASCII or contain such a run. If any part
+of a symbol cannot be read reliably, the symbol gives no text at all.
 
 Landmarks identify detector points; the API does not infer four outer corners.
 Application actions remain outside the codec and scanner.

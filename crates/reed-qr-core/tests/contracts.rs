@@ -623,17 +623,15 @@ fn generation_preserves_quiet_zone_and_rejects_bad_settings() {
 }
 
 #[test]
-fn undeclared_shift_jis_is_read_as_text_and_keeps_its_bytes() {
+fn undeclared_shift_jis_with_a_run_of_kana_is_read_and_keeps_its_bytes() {
     for (bytes, expected) in [
         (
             b"\x82\xb1\x82\xf1\x82\xc9\x82\xbf\x82\xcd\x90\xa2\x8a\x45".as_slice(),
             "こんにちは世界",
         ),
-        (b"\x93\x8c\x8b\x9e\x93\x73\x8d\x60\x8b\xe6", "東京都港区"),
-        (b"\xc3\xbd\xc4\xc3\xde\xb0\xc0", "ﾃｽﾄﾃﾞｰﾀ"),
         (
-            b"\x8f\xa4\x95\x69\x41\x2d\x31\x32\x20\xb6\xde\xd7\xbd",
-            "商品A-12 ｶﾞﾗｽ",
+            b"Google \x83\x82\x83\x6f\x83\x43\x83\x8b",
+            "Google モバイル",
         ),
     ] {
         let result = decode(&independent_qr(bytes, true)).remove(0);
@@ -655,6 +653,16 @@ fn undeclared_text_in_other_legacy_encodings_is_not_guessed() {
         ("Big5", b"\xa7A\xa6n\xa5@\xac\xc9"),
         ("EUC-KR", b"\xbe\xc8\xb3\xe7\xc7\xcf\xbc\xbc\xbf\xe4"),
         ("EUC-JP", b"\xa4\xb3\xa4\xf3\xa4\xcb\xa4\xc1\xa4\xcf"),
+        // These are also valid Shift_JIS.
+        ("GBK or Shift_JIS: 偁 or あ", b"\x82\xa0"),
+        ("GBK: 平安", b"\xc6\xbd\xb0\xb2"),
+        ("GBK: 茶叶", b"\xb2\xe8\xd2\xb6"),
+        ("EUC-KR: 제품", b"\xc1\xa6\xc7\xb0"),
+        ("EUC-JP: 名前", b"\xcc\xbe\xc1\xb0"),
+        (
+            "GBK or Shift_JIS: 棉晦草 or ﾃﾞｻﾞｲﾝ",
+            b"\xc3\xde\xbb\xde\xb2\xdd",
+        ),
     ] {
         let result = decode(&independent_qr(bytes, true)).remove(0);
         assert_eq!(result.text, None, "{encoding}");
@@ -671,6 +679,23 @@ fn declared_character_sets_are_decoded_strictly() {
         (20, b"\x93\x8c\x8b\x9e", Some("東京")),
         (26, "世界".as_bytes(), Some("世界")),
         (26, b"\xff\xfe", None),
+        (25, b"\x00A\xd8\x3d\xde\x00", Some("A😀")),
+        (25, b"\xfe\xff\x00A", Some("A")),
+        (25, b"\xff\xfeA\x00", None),
+        (25, b"\xef\xbb\xbfABC", Some("\u{efbb}\u{bf41}\u{4243}")),
+        (25, b"\x00A\x00", None),
+        (25, b"\x00A\xd8\x3d", None),
+        (25, b"\xde\x00\x00A", None),
+        (33, b"A\x00\x3d\xd8\x00\xde", Some("A😀")),
+        (33, b"\xfe\xff\x00A", None),
+        (33, b"A", None),
+        (34, b"\x00\x00\x00A\x00\x01\xf6\x00", Some("A😀")),
+        (34, b"\x00\x00\x00AX", None),
+        (34, b"\x00", None),
+        (34, b"\x00\x11\x00\x00", None),
+        (34, b"\x00\x00\xd8\x00", None),
+        (35, b"A\x00\x00\x00", Some("A")),
+        (35, b"A\x00\x00\x00X", None),
     ] {
         let mut bits = Bits::new(Version::Normal(3));
         bits.push_eci_designator(eci).unwrap();
@@ -687,7 +712,7 @@ fn declared_character_sets_are_decoded_strictly() {
 fn kanji_and_hanzi_modes_are_read_alongside_byte_segments() {
     let mut bits = Bits::new(Version::Normal(3));
     bits.push_kanji_data(b"\x93\x8c\x8b\x9e").unwrap();
-    bits.push_byte_data(b"\x81\x40\xc3\xbd\xc4").unwrap();
+    bits.push_byte_data(b"\x83\x65\x83\x58\x83\x67").unwrap();
     bits.push_terminator(EcLevel::M).unwrap();
     let kanji = render_qr(&QrCode::with_bits(bits, EcLevel::M).unwrap());
     // Byte mode "A:", then Hanzi mode, subset 1, with 中国 (GB 2312 D6D0 B9FA).
@@ -703,7 +728,7 @@ fn kanji_and_hanzi_modes_are_read_alongside_byte_segments() {
         (0, 4),
     ]);
     for (image, text, segment) in [
-        (kanji, "東京　ﾃｽﾄ", b"\x81\x40\xc3\xbd\xc4".as_slice()),
+        (kanji, "東京テスト", b"\x83\x65\x83\x58\x83\x67".as_slice()),
         (hanzi, "A:中国", b"A:"),
     ] {
         let result = decode(&image).remove(0);
@@ -711,6 +736,115 @@ fn kanji_and_hanzi_modes_are_read_alongside_byte_segments() {
         assert_eq!(result.byte_segments, [segment]);
         assert!(result.payload_bytes.is_none());
         assert_eq!(result.payload_status, PayloadStatus::TextOnly);
+    }
+}
+
+#[test]
+fn kanji_mode_does_not_decide_how_undeclared_bytes_are_read() {
+    // The bytes are "é" in UTF-8 and "ﾃｩ" in Shift_JIS.
+    let bytes = b"\xc3\xa9";
+    let mut bits = Bits::new(Version::Normal(3));
+    bits.push_kanji_data(b"\x93\x8c\x8b\x9e").unwrap();
+    bits.push_byte_data(bytes).unwrap();
+    bits.push_terminator(EcLevel::M).unwrap();
+    let code = QrCode::with_bits(bits, EcLevel::M).unwrap();
+    let result = decode(&render_qr(&code)).remove(0);
+    assert_eq!(result.text, None);
+    assert_eq!(result.byte_segments, [bytes]);
+    assert_eq!(result.payload_status, PayloadStatus::Unsupported);
+}
+
+#[test]
+fn symbols_without_byte_segments_return_all_of_their_text_or_none() {
+    let numeric = [(0b0001, 4), (4, 10), (123, 10), (4, 4)];
+    let kanji = |code: u32| {
+        let offset = code - 0x8140;
+        let value = (offset >> 8) * 0xc0 + (offset & 0xff);
+        [(0b1000, 4), (1, 8), (value, 13)]
+    };
+    let hanzi = |code: u32| {
+        let offset = code - if code < 0xb000 { 0xa1a1 } else { 0xa6a1 };
+        let value = (offset >> 8) * 0x60 + (offset & 0xff);
+        [(0b1101, 4), (1, 4), (1, 8), (value, 13)]
+    };
+    // 0x817f in Shift_JIS and 0xd6ff in GB 2312 are not characters.
+    for (fields, expected) in [
+        (numeric.to_vec(), Some("1234")),
+        ([&numeric[..], &kanji(0x938c)].concat(), Some("1234東")),
+        ([&numeric[..], &kanji(0x817f)].concat(), None),
+        (kanji(0x817f).to_vec(), None),
+        ([&hanzi(0xd6d0)[..], &numeric].concat(), Some("中1234")),
+        ([&numeric[..], &hanzi(0xd6ff)].concat(), None),
+        (hanzi(0xd6ff).to_vec(), None),
+    ] {
+        let result = decode(&raw_qr(&fields)).remove(0);
+        assert_eq!(result.text.as_deref(), expected, "{fields:?}");
+        assert!(result.payload_bytes.is_none() && result.byte_segments.is_empty());
+        assert_eq!(
+            result.payload_status,
+            if expected.is_some() {
+                PayloadStatus::TextOnly
+            } else {
+                PayloadStatus::Unsupported
+            }
+        );
+    }
+}
+
+#[test]
+fn gs1_and_structured_append_symbols_are_not_presented_as_plain_payloads() {
+    let digits = [(0b0001, 4), (2, 10), (10, 7)];
+    // "AB%C" in alphanumeric mode.
+    let characters = [(0b0010, 4), (4, 9), (10 * 45 + 11, 11), (38 * 45 + 12, 11)];
+    let gs1 = [(0b0101, 4)];
+    let part_of_two = [(0b0011, 4), (0x01, 8), (0, 8)];
+    let bytes = [(0b0100, 4), (1, 8), (0x41, 8)];
+    for (fields, expected) in [
+        ([&digits[..], &characters].concat(), Some("10AB%C")),
+        // The percent sign separates the fields of GS1 data.
+        (
+            [&gs1[..], &digits, &characters].concat(),
+            Some("10AB\u{1d}C"),
+        ),
+        ([&gs1[..], &digits, &bytes].concat(), None),
+        ([&part_of_two[..], &digits].concat(), None),
+    ] {
+        let result = decode(&raw_qr(&fields)).remove(0);
+        assert_eq!(result.text.as_deref(), expected, "{fields:?}");
+        assert!(result.payload_bytes.is_none());
+    }
+}
+
+#[test]
+fn the_smallest_symbols_are_not_corrected_beyond_the_limits_of_the_standard() {
+    for (version, level, limit) in [
+        (1, EcLevel::L, 2),
+        (1, EcLevel::M, 4),
+        (2, EcLevel::L, 4),
+        // Every correction that is possible is also allowed.
+        (1, EcLevel::Q, 6),
+    ] {
+        let code = QrCode::with_version(b"LIMIT", Version::Normal(version), level).unwrap();
+        let (modules, last) = (code.width(), code.width() - 1);
+        // One module in each of the codewords in the last three pairs of columns.
+        let rows = (0..(modules - 9) / 4).map(|index| last - 4 * index);
+        let damaged: Vec<_> = [last, last - 2, last - 4]
+            .into_iter()
+            .flat_map(|x| rows.clone().map(move |y| (x, y)))
+            .collect();
+        for (errors, expected) in [(limit, Some("LIMIT")), (limit + 1, None)] {
+            let mut colors = code.to_colors();
+            for &(x, y) in damaged.iter().take(errors) {
+                colors[y * modules + x] = !colors[y * modules + x];
+            }
+            let image = render_modules(&colors, modules);
+            let mirrored = image::imageops::flip_horizontal(&image);
+            for image in [image, mirrored] {
+                let texts: Vec<_> = decode(&image).into_iter().map(|r| r.text).collect();
+                let expected: Vec<_> = expected.iter().map(|t| Some(t.to_string())).collect();
+                assert_eq!(texts, expected, "{version} {level:?}, {errors} errors");
+            }
+        }
     }
 }
 
@@ -779,11 +913,10 @@ fn blurred_symbols_are_read() {
     }
 }
 
-#[test]
-fn strongly_tilted_symbols_are_read() {
+// Opposite sides differ clearly in length.
+fn tilted_symbol() -> (GrayImage, &'static str) {
     let (symbol, text) = dense_symbol();
     let side = symbol.width() as f32;
-    // Opposite sides differ clearly in length.
     let outline = [(20.0, 20.0), (251.0, 24.0), (205.0, 227.0), (18.0, 190.0)];
     let to_symbol = PerspectiveTransform::quadrilateralToQuadrilateral(
         Quadrilateral::from(outline.map(|(x, y)| rxing::point(x, y))),
@@ -794,11 +927,57 @@ fn strongly_tilted_symbols_are_read() {
         let point = to_symbol.transform_point(rxing::point(x + 0.5, y + 0.5));
         (point.x - 0.5, point.y - 0.5)
     });
+    (tilted, text)
+}
+
+#[test]
+fn strongly_tilted_symbols_are_read() {
+    let (tilted, text) = tilted_symbol();
     for image in [image::imageops::rotate90(&tilted), tilted] {
         let results = decode(&image);
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].text.as_deref(), Some(text));
     }
+}
+
+#[test]
+fn tilted_symbols_are_read_beside_other_symbols_and_false_finder_patterns() {
+    let (tilted, text) = tilted_symbol();
+    let neighbor = independent_qr(b"NEIGHBOR", false);
+    // The top left finder pattern and its quiet zone.
+    let finder = image::imageops::crop_imm(&neighbor, 0, 0, 12 * 6, 12 * 6).to_image();
+    for (other, expected) in [(&neighbor, vec!["NEIGHBOR", text]), (&finder, vec![text])] {
+        let mut frame = GrayImage::from_pixel(640, 480, image::Luma([255]));
+        image::imageops::replace(&mut frame, &tilted, 0, 0);
+        image::imageops::replace(&mut frame, other, 400, 200);
+        let mut texts: Vec<_> = decode(&frame).into_iter().filter_map(|r| r.text).collect();
+        texts.sort();
+        assert_eq!(texts, expected);
+    }
+}
+
+#[test]
+fn several_bent_symbols_in_one_frame_are_read() {
+    let label = |index: i64| format!("BENT LABEL {index} {}", "0123456789".repeat(4));
+    let mut frame = GrayImage::from_pixel(920, 920, image::Luma([255]));
+    for index in 0..4 {
+        let code = QrCode::with_version(label(index), Version::Normal(12), EcLevel::M).unwrap();
+        let symbol = remap(&render_qr(&code), |x, y| wave(x, y, 5.0, 250.0));
+        image::imageops::replace(&mut frame, &symbol, index % 2 * 460, index / 2 * 460);
+    }
+    let mut texts: Vec<_> = decode(&frame).into_iter().filter_map(|r| r.text).collect();
+    texts.sort();
+    assert_eq!(texts, (0..4).map(label).collect::<Vec<_>>());
+}
+
+#[test]
+fn another_size_is_tried_when_the_likeliest_one_cannot_be_decoded() {
+    // Its size is estimated as 25 modules first. It has 29.
+    let png = include_bytes!("fixtures/generated/creased-and-blurred.png");
+    let image = image::load_from_memory(png).unwrap().to_luma8();
+    let results = decode(&image);
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].text.as_deref(), Some("ljrpzth719gy76jj"));
 }
 
 #[test]

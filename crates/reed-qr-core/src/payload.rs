@@ -4,6 +4,8 @@ use rxing::{
 };
 
 const ALPHANUMERIC: &[u8; 45] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:";
+// Kana in a row that identify Shift_JIS.
+const MIN_KANA_RUN: usize = 3;
 
 pub(crate) struct Payload {
     /// The byte segments are the whole payload.
@@ -21,21 +23,20 @@ enum Part {
     Bytes(Vec<u8>, Option<u32>),
 }
 
-/// Reads the error-corrected codewords of a symbol with byte segments.
+/// Reads the error-corrected codewords of a symbol.
 ///
-/// Returns `None` if they do not match `segments` or use a mode, such as FNC1,
-/// whose content is more than its characters.
+/// Returns `None` if they are malformed, do not match `segments`, or combine FNC1
+/// with bytes. The text is missing if any part of it cannot be read reliably.
 pub(crate) fn read(raw: &[u8], version: u32, segments: &[Vec<u8>]) -> Option<Payload> {
     let parts = parse(raw, version)?;
     let bytes = parts.iter().filter_map(|part| match part {
         Part::Bytes(bytes, _) => Some(bytes),
         _ => None,
     });
-    if segments.is_empty() || !bytes.eq(segments) {
+    if !bytes.eq(segments) {
         return None;
     }
-    let is_bytes = parts.len() == segments.len();
-    let has_kanji = parts.iter().any(|part| matches!(part, Part::Kanji(_)));
+    let is_bytes = !segments.is_empty() && parts.len() == segments.len();
     let text = if is_bytes
         && parts
             .iter()
@@ -44,10 +45,7 @@ pub(crate) fn read(raw: &[u8], version: u32, segments: &[Vec<u8>]) -> Option<Pay
         // Segments can split a character, so read them together.
         undeclared_text(segments.concat())
     } else {
-        parts
-            .into_iter()
-            .map(|part| part_text(part, has_kanji))
-            .collect()
+        parts.into_iter().map(part_text).collect()
     };
     Some(Payload { is_bytes, text })
 }
@@ -56,6 +54,7 @@ fn parse(raw: &[u8], version: u32) -> Option<Vec<Part>> {
     let version = Version::getVersionForNumber(version).ok()?;
     let mut bits = BitSource::new(raw);
     let mut eci = None;
+    let mut has_separators = false;
     let mut parts = Vec::new();
     while bits.available() >= 4 {
         let mode = Mode::forBits(bits.readBits(4).ok()? as u8).ok()?;
@@ -71,6 +70,13 @@ fn parse(raw: &[u8], version: u32) -> Option<Vec<Part>> {
                 });
                 continue;
             }
+            // GS1 data. The mark belongs at the start.
+            Mode::FNC1_FIRST_POSITION if parts.is_empty() => {
+                has_separators = true;
+                continue;
+            }
+            // Bytes in GS1 data are rare, and their meaning is not certain.
+            Mode::BYTE if has_separators => return None,
             Mode::NUMERIC | Mode::ALPHANUMERIC | Mode::BYTE | Mode::KANJI => {}
             // The only defined subset is GB 2312.
             Mode::HANZI if bits.readBits(4).ok()? == 1 => {}
@@ -81,7 +87,17 @@ fn parse(raw: &[u8], version: u32) -> Option<Vec<Part>> {
             .ok()? as usize;
         parts.push(match mode {
             Mode::NUMERIC => Part::Characters(numeric(&mut bits, count)?),
-            Mode::ALPHANUMERIC => Part::Characters(alphanumeric(&mut bits, count)?),
+            Mode::ALPHANUMERIC => {
+                let text = alphanumeric(&mut bits, count)?;
+                Part::Characters(if has_separators {
+                    // A single percent sign stands for the separator, a double one for itself.
+                    text.replace("%%", "\0")
+                        .replace('%', "\x1d")
+                        .replace('\0', "%")
+                } else {
+                    text
+                })
+            }
             Mode::KANJI => Part::Kanji(double_bytes(&mut bits, count, 0xc0, [0x8140, 0xc140])?),
             Mode::HANZI => Part::Hanzi(double_bytes(&mut bits, count, 0x60, [0xa1a1, 0xa6a1])?),
             _ => {
@@ -141,7 +157,7 @@ fn double_bytes(
     Some(bytes)
 }
 
-fn part_text(part: Part, has_kanji: bool) -> Option<String> {
+fn part_text(part: Part) -> Option<String> {
     match part {
         Part::Characters(text) => Some(text),
         Part::Kanji(bytes) => decode_as(CharacterSet::Shift_JIS, &bytes),
@@ -151,23 +167,22 @@ fn part_text(part: Part, has_kanji: bool) -> Option<String> {
             charset => decode_as(charset, &bytes),
         },
         Part::Bytes(bytes, None) if bytes.is_ascii() => String::from_utf8(bytes).ok(),
-        // Kanji mode elsewhere in the symbol points to Shift_JIS.
-        Part::Bytes(bytes, None) if has_kanji => shift_jis(&bytes).map(|(text, _)| text),
-        Part::Bytes(_, None) => None,
+        // Too little evidence for UTF-8, which is only one of the common choices here.
+        Part::Bytes(bytes, None) => kana_text(&bytes),
     }
 }
 
-/// Decodes strictly. The library treats leading bytes that look like a Unicode
-/// byte order mark as one, whatever the character set, so they are kept away from
-/// the start.
+/// Decodes strictly in the given character set.
 fn decode_as(charset: CharacterSet, bytes: &[u8]) -> Option<String> {
     match charset {
         CharacterSet::UTF8 => String::from_utf8(bytes.to_vec()).ok(),
-        CharacterSet::UTF16BE
-        | CharacterSet::UTF16LE
-        | CharacterSet::UTF32BE
-        | CharacterSet::UTF32LE => charset.decode(bytes).ok(),
+        CharacterSet::UTF16BE => utf16(bytes, u16::from_be_bytes),
+        CharacterSet::UTF16LE => utf16(bytes, u16::from_le_bytes),
+        CharacterSet::UTF32BE => utf32(bytes, u32::from_be_bytes),
+        CharacterSet::UTF32LE => utf32(bytes, u32::from_le_bytes),
         _ => {
+            // The library obeys a leading Unicode byte order mark whatever the character
+            // set, so bytes that look like one are kept away from the start.
             let mut text = charset.decode(&[b" ", bytes].concat()).ok()?;
             text.remove(0);
             Some(text)
@@ -175,74 +190,45 @@ fn decode_as(charset: CharacterSet, bytes: &[u8]) -> Option<String> {
     }
 }
 
-/// Reads bytes without a declared character set as UTF-8 or, if the content is
-/// clearly Japanese, Shift_JIS. Other legacy encodings cannot be told apart.
+fn utf16(bytes: &[u8], unit: fn([u8; 2]) -> u16) -> Option<String> {
+    let (pairs, rest) = bytes.as_chunks();
+    let units = pairs.iter().map(|&pair| unit(pair));
+    let text: String = char::decode_utf16(units).collect::<Result<_, _>>().ok()?;
+    // A byte order mark is dropped, unless it contradicts the declared order.
+    if !rest.is_empty() || text.starts_with('\u{fffe}') {
+        return None;
+    }
+    Some(text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned())
+}
+
+fn utf32(bytes: &[u8], unit: fn([u8; 4]) -> u32) -> Option<String> {
+    let (groups, rest) = bytes.as_chunks();
+    let text = groups.iter().map(|&group| char::from_u32(unit(group)));
+    let text = text.collect::<Option<_>>()?;
+    rest.is_empty().then_some(text)
+}
+
+/// Reads bytes without a declared character set as UTF-8 or, if they contain a run
+/// of kana, as Shift_JIS.
+///
+/// Other content is not guessed, because the same bytes are ordinary words in more
+/// than one legacy encoding.
 fn undeclared_text(bytes: Vec<u8>) -> Option<String> {
-    String::from_utf8(bytes).map_or_else(
-        |error| {
-            let (text, is_distinctive) = shift_jis(error.as_bytes())?;
-            is_distinctive.then_some(text)
-        },
-        Some,
-    )
+    String::from_utf8(bytes).map_or_else(|error| kana_text(error.as_bytes()), Some)
 }
 
-/// Decodes well-formed Shift_JIS. The flag tells whether the content is
-/// unlikely to be valid by accident in another encoding.
-fn shift_jis(bytes: &[u8]) -> Option<(String, bool)> {
+/// Decodes Shift_JIS with several full-width kana in a row. Their first bytes are
+/// unused in Big5 and EUC, and stand for rare characters in GBK.
+fn kana_text(bytes: &[u8]) -> Option<String> {
     let text = decode_as(CharacterSet::Shift_JIS, bytes)?;
-    let mut distinctive = false;
-    let mut previous = ' ';
-    let mut half_width_run = 0;
-    let mut marks = 0;
-    for character in text.chars() {
-        let fits = match character {
-            // Unassigned and user-defined codes.
-            '\u{80}' | '\u{e000}'..='\u{f8ff}' => false,
-            // Half-width voicing marks follow only the kana that take them.
-            'ﾞ' => matches!(previous, 'ｳ' | 'ｶ'..='ﾄ' | 'ﾊ'..='ﾎ'),
-            'ﾟ' => matches!(previous, 'ﾊ'..='ﾎ'),
-            // Small kana and the long vowel mark cannot start a word.
-            'ｧ'..='ｰ' => matches!(previous, 'ｦ'..='ﾟ'),
-            _ => true,
-        };
-        if !fits {
-            return None;
-        }
-        if matches!(character, 'ｦ'..='ﾟ') {
-            half_width_run += 1;
-            marks += u32::from(matches!(character, 'ﾞ' | 'ﾟ' | 'ｰ'));
-            distinctive |= half_width_run >= 3 && marks > 0;
-        } else {
-            half_width_run = 0;
-            marks = 0;
-        }
-        distinctive |= matches!(character, 'ぁ'..='ゖ' | 'ァ'..='ヺ');
-        previous = character;
+    // Unassigned and user-defined codes.
+    if text.contains(|c| matches!(c, '\u{80}' | '\u{e000}'..='\u{f8ff}')) {
+        return None;
     }
-    Some((text, distinctive || has_double_byte_run(bytes)))
-}
-
-/// Looks for two adjacent characters with lead bytes that are control codes in
-/// ISO 8859 and unused in the common Chinese and Korean encodings.
-fn has_double_byte_run(bytes: &[u8]) -> bool {
-    let mut run = 0;
-    let mut rest = bytes.iter();
-    while let Some(byte) = rest.next() {
-        match byte {
-            0x81..=0x9f => {
-                run += 1;
-                if run == 2 {
-                    return true;
-                }
-                rest.next();
-            }
-            0xe0..=0xfc => {
-                run = 0;
-                rest.next();
-            }
-            _ => run = 0,
-        }
-    }
-    false
+    let is_kana = |c: &char| matches!(c, 'ぁ'..='ゖ' | 'ァ'..='ヶ' | 'ー');
+    let characters: Vec<_> = text.chars().collect();
+    characters
+        .windows(MIN_KANA_RUN)
+        .any(|run| run.iter().all(is_kana))
+        .then_some(text)
 }

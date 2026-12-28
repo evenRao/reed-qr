@@ -37,7 +37,7 @@ if TYPE_CHECKING:
         QrImage,
     )
 
-__version__ = "1.1.0"
+__version__ = "1.1.1"
 __all__ = [
     "ScanEvent",
     "Scanner",

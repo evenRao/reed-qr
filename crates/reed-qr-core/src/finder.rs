@@ -9,7 +9,6 @@ use rxing::{
 
 const ROW_STEP: usize = 3;
 const MAX_TILTED_PATTERNS: usize = 6;
-const MAX_TILTED_SETS: usize = 3;
 const MAX_SIDE_RATIO: f32 = 2.5;
 // 45 to 135 degrees between the sides.
 const MAX_COSINE: f32 = 0.71;
@@ -99,10 +98,7 @@ pub(crate) fn tilted_sets(patterns: &[ConcentricPattern]) -> Vec<FinderPatternSe
         }
     }
     sets.sort_by(|a, b| a.0.total_cmp(&b.0));
-    sets.into_iter()
-        .map(|(_, set)| set)
-        .take(MAX_TILTED_SETS)
-        .collect()
+    sets.into_iter().map(|(_, set)| set).collect()
 }
 
 /// Repeats the cross checks that rxing's full test starts with. Nearly all false

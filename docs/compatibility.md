@@ -30,7 +30,7 @@ The source archive and Cargo package also pass license and package-content check
 A wheel rebuilt from the source archive passed all three clean-install workflows.
 
 The test suite covers independent QR generation, UTF-8 and binary payloads, declared
-and undeclared character sets, rotations, light-on-dark, noisy, blurred, tilted and
+and undeclared character sets, malformed segments, correction limits, rotations, light-on-dark, noisy, blurred, tilted and
 bent symbols, multiple symbols, packed pixel layouts, image loading and resource
 limits. Scanner tests cover overload, sampling, duplicate suppression, stale frames,
 source replacement, cancellation and shutdown. RTC tests cover selected tracks,
